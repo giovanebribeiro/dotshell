@@ -26,6 +26,12 @@ test alias keygen >/dev/null 2>&1 || alias keygen='ssh-keygen -b 7168 -t rsa'
 test alias nerdfont >/dev/null 2>&1 || alias nerdfont='bash -c  "$(curl -fsSL https://raw.githubusercontent.com/officialrajdeepsingh/nerd-fonts-installer/main/install.sh)"'
 test alias emacs >/dev/null 2>&1 || alias emacs='emacs -nw'
 
+export TODOTXT_DEFAULT_ACTION=ls
+export TODOTXT_SORT_COMMAND='env LC_COLLATE=C sort -k 2,2 -k 1,1n'
+test alias t >/dev/null 2>&1 || alias t='todo.sh'
+
+test alias today >/dev/null 2>&1 || alias today='vim +VimwikiMakeDiaryNote'
+
 # hledger
 if command -v hledger >/dev/null 2>&1; then
     JOURNAL_LOC=$HOME/moria
@@ -84,7 +90,9 @@ test alias timestamp >/dev/null 2>&1 || alias timestamp='date +%s'
 test alias ts >/dev/null 2>&1 || alias ts='date +%s'
 
 # Normal claude
-alias claude='DOTSHELL_UPDATE_DISABLED=1 claude'
+alias claude='DOTSHELL_UPDATE_DISABLED=1 ai-memory run claude'
+alias opencode='DOTSHELL_UPDATE_DISABLED=1 ai-memory run opencode2'
+alias grok='DOTSHELL_UPDATE_DISABLED=1 ai-memory run grok'
 # Daily development
 test alias claude-dev >/dev/null 2>&1 || alias claude-dev='claude --system-prompt "$(cat ~/.claude/contexts/dev.md)"'
 # PR review mode
@@ -92,9 +100,10 @@ test alias claude-review >/dev/null 2>&1 || alias claude-review='claude --system
 # Research/exploration mode
 test alias claude-research >/dev/null 2>&1 || alias claude-research='claude --system-prompt "$(cat ~/.claude/contexts/research.md)"'
 
-export TODOTXT_DEFAULT_ACTION=ls
-export TODOTXT_SORT_COMMAND='env LC_COLLATE=C sort -k 2,2 -k 1,1n'
-test alias t >/dev/null 2>&1 || alias t='todo.sh'
+# ai-memory (envs sensíveis estão dentro da pasta ~/.exports)
+export AI_MEMORY_AUTH__ROOT_NAME=root
+export AI_MEMORY_AUTH_TOKEN="$(cat ~/.local/share/ai-memory/auth-tokens/default)"
+
 
 ##
 # EXPORTS
@@ -285,8 +294,78 @@ aws-login() {
 
 }
 
+aws-emulator-start() {
+    local PORT=9297
+    local EMULATOR_BIN=/opt/aws-emulator/bin/aws-emulator
+    local LOG=$HOME/.aws/emulator/${PORT}.log
+    local ENV=$HOME/.aws/emulator/${PORT}.env
+
+    # Install if missing
+    if ! command -v aws-emulator &>/dev/null && [ ! -x "$EMULATOR_BIN" ]; then
+        echo "aws-emulator not found. Installing (requires sudo)..."
+        local arch; arch=$(uname -m)
+        local pkg_arch="amd64"; [ "$arch" = "aarch64" ] && pkg_arch="arm64"
+        local pkg; pkg=$(mktemp -d)/aws-emulator.deb
+        curl -fsSLo "$pkg" "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_${pkg_arch}.deb"
+        sudo apt-get install -y "$pkg"
+    fi
+
+    # Ensure it's on PATH
+    command -v aws-emulator &>/dev/null || export PATH=/opt/aws-emulator/bin:$PATH
+
+    # Start if not already running on this port
+    if lsof -nP -iTCP:${PORT} -sTCP:LISTEN &>/dev/null; then
+        echo "aws-emulator already running on port ${PORT}"
+    else
+        mkdir -p ~/.aws/emulator
+        nohup aws-emulator -p $PORT -t off > "$LOG" 2>&1 &
+        local pid=$!
+        echo "aws-emulator started (PID=$pid)"
+        local ca=$HOME/.aws/emulator/${PORT}/ca.pem
+        local ok=0
+        for i in $(seq 1 30); do
+            sleep 1
+            curl -sf --cacert "$ca" "https://127.0.0.1:${PORT}/__admin/health" &>/dev/null && ok=1 && break
+        done
+        [ $ok -eq 1 ] || { echo "Failed to start. Check $LOG"; return 1; }
+        echo "aws-emulator is up"
+    fi
+
+    # Write env file (ca.pem and credentials are new on every start)
+    cat > "$ENV" <<ENVEOF
+export AWS_ENDPOINT_URL=https://127.0.0.1:${PORT}
+export AWS_SHARED_CREDENTIALS_FILE=\$HOME/.aws/emulator/${PORT}/emulator_credentials
+export AWS_CONFIG_FILE=\$HOME/.aws/emulator/${PORT}/config
+export AWS_CA_BUNDLE=\$HOME/.aws/emulator/${PORT}/ca.pem
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_REGION=us-east-1
+export AWS_DEFAULT_REGION=us-east-1
+export AWS_PAGER=""
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE \
+  AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_ROLE_SESSION_NAME \
+  AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI \
+  AWS_CONTAINER_AUTHORIZATION_TOKEN
+ENVEOF
+    . "$ENV"
+    echo "Env loaded. Account: $(aws sts get-caller-identity --query Account --output text 2>/dev/null)"
+}
+
+aws-emulator-stop() {
+    local PORT=9297
+    local pid
+    pid=$(lsof -nP -iTCP:${PORT} -sTCP:LISTEN -t 2>/dev/null)
+    if [ -z "$pid" ]; then
+        echo "aws-emulator is not running on port ${PORT}"
+        return 0
+    fi
+    kill "$pid"
+    echo "aws-emulator (PID=$pid) stopped"
+    unset AWS_ENDPOINT_URL AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE AWS_CA_BUNDLE \
+          AWS_EC2_METADATA_DISABLED AWS_REGION AWS_DEFAULT_REGION AWS_PAGER
+}
+
 # cd remapping
-cd() { 
+cd() {
     builtin cd "$@" 
     [ "$PWD" == "$HOME" ] || l;
 }
@@ -395,7 +474,7 @@ kpods() { # get the list of pods from a specific namespace in k8s cluster
 
 # To use Emacs after a pipe in Linux. Usage: cat log.txt | pemacs
 pemacs() { 
-    emacs - --eval '(set-visited-file-name nil)' --eval '(set-buffer-modified-p nil)' 
+    emacsclient -t - --eval '(set-visited-file-name nil)' --eval '(set-buffer-modified-p nil)' 
 }
 
 # test later
